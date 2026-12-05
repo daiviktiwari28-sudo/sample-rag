@@ -1,0 +1,6 @@
+{
+  "name": "DocQuery RAG",
+  "description": "A Retrieval-Augmented Generation workspace for uploading documents, previewing indexed passages, and asking grounded questions with Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
