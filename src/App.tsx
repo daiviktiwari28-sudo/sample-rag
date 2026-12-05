@@ -1,28 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { AlertCircle, X } from 'lucide-react';
 import { ChatPane } from './components/ChatPane';
 import { DocumentPreviewPane } from './components/DocumentPreviewPane';
 import { Header } from './components/Header';
 import { UploadModal } from './components/UploadModal';
 import {
-  deleteDocumentById,
-  fetchDocumentById,
-  fetchDocuments,
-  indexPastedText,
-  loadSampleDocument,
-  queryRagDocument,
-  uploadDocumentFile,
+  createLocalDocument,
+  parseFileInBrowser,
+  retrievePassagesForQuestion,
+  SAMPLE_LECTURE_CONTENT,
+  SAMPLE_LECTURE_FILENAME,
+  type LocalIndexedDocument,
+} from './lib/documentRetrieval';
+import {
+  parseFileOnServerFallback,
+  queryGeminiWithPassages,
 } from './services/api';
-import type {
-  ChatMessage,
-  DocumentSummary,
-  IndexedDocumentView,
-  SourceExcerpt,
-} from './types/rag';
+import type { ChatMessage, DocumentSummary, SourceExcerpt } from './types/rag';
 
 export default function App() {
-  const [documents, setDocuments] = useState<DocumentSummary[]>([]);
-  const [activeDoc, setActiveDoc] = useState<IndexedDocumentView | null>(null);
+  const [documents, setDocuments] = useState<LocalIndexedDocument[]>([]);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [chatByDoc, setChatByDoc] = useState<Record<string, ChatMessage[]>>({});
   const [highlightedSources, setHighlightedSources] = useState<SourceExcerpt[]>([]);
   const [highlightTrigger, setHighlightTrigger] = useState(0);
@@ -33,39 +31,12 @@ export default function App() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const list = await fetchDocuments();
-        if (!mounted || list.length === 0) return;
-        setDocuments(list);
-        const first = await fetchDocumentById(list[0].id);
-        if (mounted) {
-          setActiveDoc(first);
-        }
-      } catch {
-        // No active documents yet
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  const activeDoc =
+    documents.find((d) => d.id === activeDocId) ?? documents[0] ?? null;
 
-  const activateNewDocument = useCallback((doc: IndexedDocumentView) => {
-    setActiveDoc(doc);
-    setDocuments((prev) => {
-      const summary: DocumentSummary = {
-        id: doc.id,
-        filename: doc.filename,
-        mimeType: doc.mimeType,
-        wordCount: doc.wordCount,
-        pageCount: doc.pageCount,
-        createdAt: doc.createdAt,
-      };
-      return [summary, ...prev.filter((d) => d.id !== doc.id)];
-    });
+  const activateNewDocument = useCallback((doc: LocalIndexedDocument) => {
+    setDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)]);
+    setActiveDocId(doc.id);
     setHighlightedSources([]);
     setIsUploadModalOpen(false);
     setUploadError(null);
@@ -77,11 +48,36 @@ export default function App() {
     setUploadError(null);
     setBannerError(null);
     try {
-      const indexed = await uploadDocumentFile(file);
+      let extracted: { text: string; pageCount: number };
+      try {
+        extracted = await parseFileInBrowser(file);
+      } catch (browserErr) {
+        const isPdf =
+          file.type === 'application/pdf' ||
+          file.name.toLowerCase().endsWith('.pdf');
+        if (
+          isPdf &&
+          !(
+            browserErr instanceof Error &&
+            browserErr.message.includes('No selectable text')
+          )
+        ) {
+          extracted = await parseFileOnServerFallback(file);
+        } else {
+          throw browserErr;
+        }
+      }
+
+      const indexed = createLocalDocument({
+        filename: file.name,
+        mimeType: file.type || 'text/plain',
+        text: extracted.text,
+        pageCount: extracted.pageCount,
+      });
       activateNewDocument(indexed);
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Could not upload this file.';
+        err instanceof Error ? err.message : 'Could not open this file.';
       setUploadError(message);
       if (!isUploadModalOpen) {
         setBannerError(message);
@@ -96,7 +92,19 @@ export default function App() {
     setUploadError(null);
     setBannerError(null);
     try {
-      const indexed = await indexPastedText(title, text);
+      const cleanTitle = title.trim();
+      const filename = cleanTitle
+        ? cleanTitle.endsWith('.txt') || cleanTitle.endsWith('.md')
+          ? cleanTitle
+          : `${cleanTitle}.txt`
+        : 'Pasted_Notes.txt';
+
+      const indexed = createLocalDocument({
+        filename,
+        mimeType: 'text/plain',
+        text,
+        pageCount: 1,
+      });
       activateNewDocument(indexed);
     } catch (err) {
       const message =
@@ -112,7 +120,12 @@ export default function App() {
     setUploadError(null);
     setBannerError(null);
     try {
-      const indexed = await loadSampleDocument();
+      const indexed = createLocalDocument({
+        filename: SAMPLE_LECTURE_FILENAME,
+        mimeType: 'text/markdown',
+        text: SAMPLE_LECTURE_CONTENT,
+        pageCount: 1,
+      });
       activateNewDocument(indexed);
     } catch (err) {
       const message =
@@ -126,44 +139,24 @@ export default function App() {
     }
   };
 
-  const handleSelectDocument = async (docId: string) => {
+  const handleSelectDocument = (docId: string) => {
     if (activeDoc?.id === docId) return;
-    setBannerError(null);
-    try {
-      const doc = await fetchDocumentById(docId);
-      setActiveDoc(doc);
-      setHighlightedSources([]);
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not open document.'
-      );
-    }
+    setActiveDocId(docId);
+    setHighlightedSources([]);
   };
 
-  const handleDeleteDocument = async (docId: string) => {
-    setBannerError(null);
-    try {
-      await deleteDocumentById(docId);
-      const remaining = documents.filter((d) => d.id !== docId);
-      setDocuments(remaining);
-      setChatByDoc((prev) => {
-        const next = { ...prev };
-        delete next[docId];
-        return next;
-      });
-      setHighlightedSources([]);
-
-      if (remaining.length > 0) {
-        const nextDoc = await fetchDocumentById(remaining[0].id);
-        setActiveDoc(nextDoc);
-      } else {
-        setActiveDoc(null);
-      }
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not remove document.'
-      );
-    }
+  const handleDeleteDocument = (docId: string) => {
+    setDocuments((prev) => {
+      const remaining = prev.filter((d) => d.id !== docId);
+      setActiveDocId(remaining[0]?.id ?? null);
+      return remaining;
+    });
+    setChatByDoc((prev) => {
+      const next = { ...prev };
+      delete next[docId];
+      return next;
+    });
+    setHighlightedSources([]);
   };
 
   const handleSendQuestion = async (question: string) => {
@@ -190,18 +183,22 @@ export default function App() {
     setIsQuerying(true);
 
     try {
-      const result = await queryRagDocument({
-        docId,
+      const retrievedSources = retrievePassagesForQuestion(activeDoc, question);
+
+      const answer = await queryGeminiWithPassages({
+        filename: activeDoc.filename,
         question,
+        passages: retrievedSources.map((s) => s.text),
         history: historyForApi,
       });
 
+      const highlightList = retrievedSources.slice(0, 3);
       const assistantMsg: ChatMessage = {
         id: `assistant-${Date.now()}`,
         role: 'assistant',
-        content: result.answer,
+        content: answer,
         timestamp: new Date().toISOString(),
-        sources: result.sources,
+        sources: highlightList,
       };
 
       setChatByDoc((prev) => ({
@@ -209,7 +206,7 @@ export default function App() {
         [docId]: [...(prev[docId] ?? []), assistantMsg],
       }));
 
-      setHighlightedSources(result.sources);
+      setHighlightedSources(highlightList);
       setHighlightTrigger((t) => t + 1);
     } catch (err) {
       const message =
@@ -242,6 +239,15 @@ export default function App() {
     setHighlightedSources(sources);
     setHighlightTrigger((t) => t + 1);
   };
+
+  const documentSummaries: DocumentSummary[] = documents.map((d) => ({
+    id: d.id,
+    filename: d.filename,
+    mimeType: d.mimeType,
+    wordCount: d.wordCount,
+    pageCount: d.pageCount,
+    createdAt: d.createdAt,
+  }));
 
   const activeMessages = activeDoc ? (chatByDoc[activeDoc.id] ?? []) : [];
 
@@ -280,13 +286,13 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
           <div className="lg:col-span-6">
             <DocumentPreviewPane
-              documents={documents}
+              documents={documentSummaries}
               activeDoc={activeDoc}
               highlightedSources={highlightedSources}
               highlightTrigger={highlightTrigger}
               isUploading={isUploading}
-              onSelectDocument={(id) => void handleSelectDocument(id)}
-              onDeleteDocument={(id) => void handleDeleteDocument(id)}
+              onSelectDocument={handleSelectDocument}
+              onDeleteDocument={handleDeleteDocument}
               onOpenUpload={() => {
                 setUploadError(null);
                 setIsUploadModalOpen(true);

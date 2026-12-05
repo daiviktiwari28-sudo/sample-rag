@@ -4,16 +4,10 @@ import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  deleteDocument,
+  answerFromPassages,
   extractDocumentText,
   GENERATION_MODEL,
-  getDocumentView,
-  indexDocument,
-  listDocuments,
-  queryDocument,
   RagError,
-  SAMPLE_LECTURE_CONTENT,
-  SAMPLE_LECTURE_FILENAME,
 } from './src/server/ragEngine.ts';
 import type { ChatTurn } from './src/types/rag.ts';
 
@@ -26,7 +20,7 @@ const isProduction = process.env.NODE_ENV === 'production';
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB max upload size
+    fileSize: 15 * 1024 * 1024, // 15 MB max upload size
   },
 });
 
@@ -38,7 +32,7 @@ function handleRouteError(res: express.Response, err: unknown) {
   if (err instanceof multer.MulterError) {
     const message =
       err.code === 'LIMIT_FILE_SIZE'
-        ? 'File is too large. Maximum supported size is 10 MB.'
+        ? 'File is too large. Maximum supported size is 15 MB.'
         : err.message;
     res.status(400).json({ error: message });
     return;
@@ -60,19 +54,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/documents', (_req, res) => {
-    res.json({ documents: listDocuments() });
-  });
-
-  app.get('/api/documents/:id', (req, res) => {
-    const doc = getDocumentView(req.params.id);
-    if (!doc) {
-      res.status(404).json({ error: 'Document not found.' });
-      return;
-    }
-    res.json({ document: doc });
-  });
-
+  // Fallback server-side parser for PDFs/text if browser parsing ever needs assistance
   app.post('/api/documents/upload', upload.single('file'), async (req, res) => {
     try {
       const file = req.file;
@@ -87,99 +69,55 @@ async function startServer() {
         file.mimetype
       );
 
-      const indexed = indexDocument({
+      res.status(200).json({
         filename: file.originalname,
         mimeType: file.mimetype || 'text/plain',
         text,
         pageCount,
       });
-
-      res.status(201).json({ document: indexed });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
 
-  app.post('/api/documents/text', (req, res) => {
-    try {
-      const { title, text } = req.body as { title?: string; text?: string };
-
-      if (!text || typeof text !== 'string' || !text.trim()) {
-        res.status(400).json({ error: 'Please paste some text to preview.' });
-        return;
-      }
-
-      const filename =
-        typeof title === 'string' && title.trim()
-          ? title.trim().endsWith('.txt') || title.trim().endsWith('.md')
-            ? title.trim()
-            : `${title.trim()}.txt`
-          : 'Pasted_Notes.txt';
-
-      const indexed = indexDocument({
-        filename,
-        mimeType: 'text/plain',
-        text,
-        pageCount: 1,
-      });
-
-      res.status(201).json({ document: indexed });
-    } catch (err) {
-      handleRouteError(res, err);
-    }
-  });
-
-  app.post('/api/documents/sample', (_req, res) => {
-    try {
-      const indexed = indexDocument({
-        filename: SAMPLE_LECTURE_FILENAME,
-        mimeType: 'text/markdown',
-        text: SAMPLE_LECTURE_CONTENT,
-        pageCount: 1,
-      });
-
-      res.status(201).json({ document: indexed });
-    } catch (err) {
-      handleRouteError(res, err);
-    }
-  });
-
-  app.delete('/api/documents/:id', (req, res) => {
-    const removed = deleteDocument(req.params.id);
-    if (!removed) {
-      res.status(404).json({ error: 'Document not found.' });
-      return;
-    }
-    res.json({ deleted: true });
-  });
-
+  // Stateless RAG generation endpoint powered by Gemini
   app.post('/api/rag/query', async (req, res) => {
     try {
-      const { docId, question, history } = req.body as {
-        docId?: string;
+      const { filename, question, passages, history } = req.body as {
+        filename?: string;
         question?: string;
+        passages?: string[];
         history?: ChatTurn[];
       };
 
-      if (!docId || typeof docId !== 'string') {
-        res.status(400).json({ error: 'Please upload a document first.' });
-        return;
-      }
       if (!question || typeof question !== 'string' || !question.trim()) {
         res.status(400).json({ error: 'Please enter a question.' });
         return;
       }
 
-      const result = await queryDocument({
-        docId,
+      if (!Array.isArray(passages) || passages.length === 0) {
+        res
+          .status(400)
+          .json({ error: 'Please upload a document before asking a question.' });
+        return;
+      }
+
+      const answer = await answerFromPassages({
+        filename: typeof filename === 'string' ? filename : 'Uploaded Document',
         question,
+        passages,
         history: Array.isArray(history) ? history : [],
       });
 
-      res.json(result);
+      res.json({ answer });
     } catch (err) {
       handleRouteError(res, err);
     }
+  });
+
+  // Ensure unmatched /api/* routes always return clean JSON instead of HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   app.use(
